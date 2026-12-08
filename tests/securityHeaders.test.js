@@ -1,4 +1,4 @@
-// Test cấu hình bảo mật của bản build: CSP chèn vào index.html và header của Vercel.
+// Test cấu hình bảo mật của bản build: CSP chèn vào index.html và header của Nginx.
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { buildContentSecurityPolicy, contentSecurityPolicyPlugin } from '../config/csp.js'
@@ -31,6 +31,13 @@ describe('Content-Security-Policy', () => {
     expect(policy['img-src']).toContain('https://lh3.googleusercontent.com')
   })
 
+  it('API cùng tên miền qua đường dẫn tương đối thì chỉ cần self', () => {
+    const relative = directives(buildContentSecurityPolicy('/api/v1'))
+    expect(relative['connect-src'][0]).toBe("'self'")
+    expect(relative['connect-src']).not.toContain('')
+    expect(relative['connect-src']).not.toContain('*')
+  })
+
   it('thiếu VITE_API_BASE_URL thì báo lỗi lúc build thay vì ra CSP sai', () => {
     expect(() => buildContentSecurityPolicy(undefined)).toThrow()
   })
@@ -45,12 +52,16 @@ describe('Content-Security-Policy', () => {
   })
 })
 
-describe('header của Vercel', () => {
-  const config = JSON.parse(readFileSync('vercel.json', 'utf8'))
-  const headers = Object.fromEntries(config.headers[0].headers.map(({ key, value }) => [key, value]))
+describe('header của Nginx', () => {
+  const config = readFileSync('nginx/default.conf.template', 'utf8')
+  const headers = Object.fromEntries(
+    [...config.matchAll(/add_header\s+(\S+)\s+"([^"]*)"\s+always;/g)].map(([, key, value]) => [key, value]),
+  )
 
-  it('áp cho mọi đường dẫn', () => {
-    expect(config.headers[0].source).toBe('/(.*)')
+  it('không location nào tự khai add_header, để header cấp server áp cho mọi đường dẫn', () => {
+    const withoutComments = config.replace(/#.*$/gm, '')
+    const locations = withoutComments.split(/\n\s*location\s/).slice(1)
+    for (const block of locations) expect(block).not.toContain('add_header')
   })
 
   it('chặn nhúng trang vào iframe để chống clickjacking', () => {

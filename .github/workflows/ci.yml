@@ -1,8 +1,8 @@
 name: CI
 
 # Sáu chặng nối tiếp: build → lint → test → quét bảo mật → kiểm kích thước gói
-# → triển khai. Frontend không có chặng Docker như backend vì nó được phục vụ
-# dưới dạng tệp tĩnh trên Vercel, không đóng gói thành image.
+# và Docker → triển khai. Trên main: chặng Docker đẩy image Nginx lên GHCR, chặng 6
+# vào Tailscale rồi gọi Komodo deploy lên server.
 
 on:
   push:
@@ -14,6 +14,9 @@ env:
   NODE_VERSION: '20'
   # Ngưỡng kích thước gói sau khi build, tính bằng kilobyte.
   BUNDLE_BUDGET_KB: 1200
+  # Gọi API bằng đường dẫn tương đối: Nginx trong image chuyển /api sang backend, nên
+  # image không gắn với IP hay tên miền nào và không phải build lại khi đổi địa chỉ.
+  VITE_API_BASE_URL: /api/v1
 
 jobs:
   build:
@@ -26,6 +29,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - run: npm ci
+      # Plugin CSP dừng build khi thiếu VITE_API_BASE_URL, biến này khai ở khối env đầu file.
       - run: npm run build
 
       # Giữ lại kết quả build để chặng kiểm kích thước dùng lại, khỏi build hai lần.
@@ -106,27 +110,120 @@ jobs:
             exit 1
           fi
 
-  deploy:
-    name: 6 · Triển khai staging
-    needs: [lint, test, security, bundle-size]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+  docker:
+    name: 5 · Docker
+    needs: [lint, test, security]
     runs-on: ubuntu-latest
-    environment: staging
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
 
-      # Chưa cấu hình token thì bỏ qua chứ không báo đỏ.
-      - name: Đẩy lên Vercel
-        env:
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+      # GHCR bắt tên image viết thường, mà tên tài khoản GitHub có chữ hoa.
+      - name: Đặt tên image
+        id: img
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/techshop-fe" >> "$GITHUB_OUTPUT"
+
+      - name: Dựng image
+        run: >
+          docker build
+          --build-arg VITE_API_BASE_URL=$VITE_API_BASE_URL
+          --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          --label org.opencontainers.image.revision=${{ github.sha }}
+          -t ${{ steps.img.outputs.name }}:${{ github.sha }}
+          -t ${{ steps.img.outputs.name }}:latest .
+
+      # Chạy thử container: Nginx phải khởi động được và trả index.html cho đường dẫn sâu.
+      - name: Chạy thử image
         run: |
-          if [ -z "$VERCEL_TOKEN" ]; then
-            echo "::warning::Chưa có VERCEL_TOKEN trong secrets, bỏ qua bước triển khai."
+          docker run -d --name fe -p 8080:8080 -e BACKEND_UPSTREAM=127.0.0.1:3000 ${{ steps.img.outputs.name }}:${{ github.sha }}
+          sleep 3
+          curl -fsS http://localhost:8080/healthz
+          curl -fsS http://localhost:8080/products/abc | grep -q '<div id="root">'
+          docker rm -f fe
+
+      - name: Trivy quét image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ steps.img.outputs.name }}:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      # Chỉ push lên main mới đẩy image: nhánh khác và pull request chỉ kiểm tra build được.
+      - name: Đăng nhập GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Đẩy image lên GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          docker push ${{ steps.img.outputs.name }}:${{ github.sha }}
+          docker push ${{ steps.img.outputs.name }}:latest
+
+  deploy:
+    name: 6 · Triển khai lên server
+    needs: [bundle-size, docker]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      KOMODO_URL: ${{ vars.KOMODO_URL }}
+      KOMODO_STACK: ${{ vars.KOMODO_STACK || 'techshop' }}
+      PUBLIC_URL: ${{ vars.PUBLIC_URL }}
+    steps:
+      # Thiếu secret thì bỏ qua chứ không báo đỏ, để đường ống dùng được trước khi server sẵn sàng.
+      - name: Kiểm tra cấu hình
+        id: cfg
+        env:
+          TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
+        run: |
+          if [ -z "$TS_OAUTH_CLIENT_ID" ] || [ -z "$KOMODO_API_KEY" ] || [ -z "$KOMODO_URL" ]; then
+            echo "::warning::Thiếu TS_OAUTH_CLIENT_ID, KOMODO_API_KEY hoặc KOMODO_URL, bỏ qua bước triển khai."
             exit 0
           fi
-          npx -y vercel@latest deploy --prod --yes --token "$VERCEL_TOKEN"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      # Komodo chỉ vào được qua Tailscale, nên máy chạy CI vào tailnet tạm thời bằng một node tag:ci.
+      # --accept-routes để đi qua subnet router tới IP LAN của server.
+      - name: Vào Tailscale
+        if: steps.cfg.outputs.ready == 'true'
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          args: --accept-routes
+
+      # Komodo kéo image :latest mới về rồi chạy lại riêng service fe.
+      - name: Gọi Komodo deploy service fe
+        if: steps.cfg.outputs.ready == 'true'
+        env:
+          KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
+          KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
+        run: |
+          curl -fsS -X POST "$KOMODO_URL/execute" \
+            -H "Content-Type: application/json" \
+            -H "X-Api-Key: $KOMODO_API_KEY" \
+            -H "X-Api-Secret: $KOMODO_API_SECRET" \
+            -d "{\"type\":\"DeployStack\",\"params\":{\"stack\":\"$KOMODO_STACK\",\"services\":[\"fe\"]}}"
+
+      - name: Kiểm tra site còn sống
+        if: steps.cfg.outputs.ready == 'true' && env.PUBLIC_URL != ''
+        run: |
+          sleep 20
+          for i in $(seq 1 20); do
+            if curl -fsS "$PUBLIC_URL/" | grep -q '<div id="root">'; then
+              echo "Site trả lời sau $i lần thử."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Site không trả lời sau 5 phút."
+          exit 1

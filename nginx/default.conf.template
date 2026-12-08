@@ -1,0 +1,68 @@
+# Nginx của image frontend: phục vụ SPA và chuyển /api sang backend, để FE và BE cùng một tên miền.
+# ${BACKEND_UPSTREAM} được thay lúc container khởi động.
+
+# IP thật của người dùng. Đi qua Cloudflare Tunnel thì lấy header CF-Connecting-IP do Cloudflare
+# gắn; vào thẳng bằng IP:cổng thì lấy địa chỉ của kết nối. Backend tin đúng một chặng là Nginx.
+map $http_cf_connecting_ip $client_ip {
+    ""      $remote_addr;
+    default $http_cf_connecting_ip;
+}
+
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    server_tokens off;
+    # Ảnh upload của admin đi qua đây trước khi tới backend.
+    client_max_body_size 10m;
+
+    gzip on;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+    gzip_min_length 1024;
+
+    # DNS nội bộ của Docker. Hỏi lại địa chỉ backend mỗi 10 giây, vì container be
+    # đổi IP mỗi lần redeploy; không có dòng này Nginx giữ IP cũ và trả 502.
+    resolver 127.0.0.11 valid=10s ipv6=off;
+
+    # Header bảo mật cho mọi trang: chống nhúng iframe, chống đoán kiểu nội dung.
+    add_header Content-Security-Policy "frame-ancestors 'none'" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+
+    # Healthcheck của container, không ghi log.
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # API và Swagger: chuyển nguyên request sang backend.
+    location /api/ {
+        set $backend http://${BACKEND_UPSTREAM};
+        proxy_pass $backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $client_ip;
+        proxy_set_header X-Forwarded-For $client_ip;
+        proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+        # Trợ lý AI có thể trả lời chậm vì gọi Gemini nhiều lượt.
+        proxy_read_timeout 120s;
+    }
+
+    # Tệp build có hash trong tên nên cache được lâu. Dùng `expires` thay add_header
+    # vì add_header trong location sẽ xoá bộ header bảo mật khai ở cấp server.
+    location /assets/ {
+        expires 1y;
+        try_files $uri =404;
+    }
+
+    # Mọi đường dẫn khác trả index.html để React Router xử lý, F5 ở trang sâu không bị 404.
+    location / {
+        expires -1;
+        try_files $uri $uri/ /index.html;
+    }
+}

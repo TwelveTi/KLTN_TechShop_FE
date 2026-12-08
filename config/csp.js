@@ -13,7 +13,9 @@ export const EXTRA_CONNECT_SOURCES = ['https://provinces.open-api.vn']
 
 export function buildContentSecurityPolicy(apiBaseUrl) {
   if (!apiBaseUrl) throw new Error('VITE_API_BASE_URL chưa đặt, không dựng được CSP')
-  const apiOrigin = new URL(apiBaseUrl).origin
+  // Đường dẫn tương đối như /api/v1 nghĩa là API cùng tên miền với trang, 'self' đã đủ.
+  // Nhờ vậy một image chạy được cả qua IP:cổng lẫn qua tên miền mà không build lại.
+  const apiOrigin = apiBaseUrl.startsWith('/') ? '' : new URL(apiBaseUrl).origin
 
   return [
     "default-src 'self'",
@@ -21,7 +23,7 @@ export function buildContentSecurityPolicy(apiBaseUrl) {
     "style-src 'self'",
     "font-src 'self' data:",
     `img-src 'self' data: blob: ${IMAGE_SOURCES.join(' ')}`,
-    `connect-src 'self' ${apiOrigin} ${EXTRA_CONNECT_SOURCES.join(' ')}`,
+    ["connect-src 'self'", apiOrigin, ...EXTRA_CONNECT_SOURCES].filter(Boolean).join(' '),
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
