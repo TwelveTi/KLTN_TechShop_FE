@@ -1,11 +1,11 @@
-import axiosClient from './axiosClient'
+import axiosClient, { newUuid } from './axiosClient'
 
 // Đặt hàng và thanh toán.
 const orderApi = {
   // Idempotency-Key giúp bấm đặt hàng hai lần không tạo ra hai đơn.
   createOrder: (payload) =>
     axiosClient.post('/orders', payload, {
-      headers: { 'Idempotency-Key': crypto.randomUUID() },
+      headers: { 'Idempotency-Key': newUuid() },
     }),
 
   getMyOrders: () => axiosClient.get('/orders/me'),

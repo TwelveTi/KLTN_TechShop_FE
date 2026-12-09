@@ -28,11 +28,22 @@ try {
 // Phát ra khi phiên đăng nhập không còn dùng được, AuthContext nghe để đưa về trạng thái khách.
 export const SESSION_ENDED_EVENT = 'techshop:session-ended'
 
+// Sinh UUID v4. crypto.randomUUID chỉ có trên HTTPS hoặc localhost,
+// truy cập qua http://IP thì dựng UUID từ crypto.getRandomValues.
+export function newUuid() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  const b = crypto.getRandomValues(new Uint8Array(16))
+  b[6] = (b[6] & 0x0f) | 0x40
+  b[8] = (b[8] & 0x3f) | 0x80
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+}
+
 // Mỗi khách (kể cả chưa đăng nhập) có một id riêng để backend nhớ hội thoại AI.
 export function getVisitorId() {
   let id = localStorage.getItem('visitorId')
   if (!id) {
-    id = crypto.randomUUID()
+    id = newUuid()
     localStorage.setItem('visitorId', id)
   }
   return id
